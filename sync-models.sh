@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Share GGUF models between Ollama and LM Studio on macOS and Linux.
-# - ollama-to-lmstudio: Creates hardlinks (0 extra disk space) in LM Studio's models folder,
-#                       including vision projectors (mmproj) for multimodal models.
-# - lmstudio-to-ollama: Imports LM Studio .gguf files into Ollama via `ollama create`.
+# Share GGUF models between Ollama and LM Studio on macOS and Linux with zero duplicate disk space.
+# - ollama-to-lmstudio: Creates hardlinks (0 extra bytes) in LM Studio's models/ollama-linked folder,
+#                       updates stale links, and prunes orphaned links for models removed from Ollama.
+# - lmstudio-to-ollama: Pre-hardlinks standalone .gguf files into Ollama's blob store (0 extra bytes,
+#                       no copy) before running `ollama create`. Deduplicates identical blobs.
 # - both:               Runs both directions.
 # Run with no arguments for an interactive menu.
 
@@ -47,12 +48,12 @@ LMSTUDIO_MODELS_DIR="$(detect_lmstudio_dir)"
 DIRECTION="${1:-}"
 if [[ -z "$DIRECTION" ]]; then
   echo ""
-  echo "Ollama <-> LM Studio Model Sync"
+  echo "Ollama <-> LM Studio Model Sync (Zero-Copy / Hardlinks)"
   echo "  Ollama dir:    $OLLAMA_MODELS_DIR"
   echo "  LM Studio dir: $LMSTUDIO_MODELS_DIR"
   echo ""
-  echo "  1) Ollama -> LM Studio  (0 extra disk space, hardlinks)"
-  echo "  2) LM Studio -> Ollama  (copies into Ollama via 'ollama create')"
+  echo "  1) Ollama -> LM Studio  (0 extra disk space + prune deleted models)"
+  echo "  2) LM Studio -> Ollama  (0 extra disk space, pre-hardlinked blob)"
   echo "  3) Both"
   echo ""
   read -r -p "Choose an option [1-3]: " choice
@@ -72,21 +73,68 @@ if [[ "$DIRECTION" != "ollama-to-lmstudio" && "$DIRECTION" != "lmstudio-to-ollam
   exit 1
 fi
 
+sha256_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$f" | awk '{print $1}'
+  else
+    python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fp:
+    for chunk in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+        h.update(chunk)
+print(h.hexdigest())
+' "$f"
+  fi
+}
+
+same_device() {
+  local a="$1" b="$2"
+  local dev_a dev_b
+  if stat -c '%d' "$a" >/dev/null 2>&1; then
+    dev_a=$(stat -c '%d' "$a")
+    dev_b=$(stat -c '%d' "$b")
+  else
+    dev_a=$(stat -f '%d' "$a")
+    dev_b=$(stat -f '%d' "$b")
+  fi
+  [[ "$dev_a" == "$dev_b" ]]
+}
+
+# Returns: 0 = skipped, 1 = failed, 2 = relinked, 3 = linked
 link_blob() {
   local src="$1"
   local dst="$2"
   local label="$3"
 
   if [[ -e "$dst" || -L "$dst" ]]; then
-    echo "[SKIP] Already linked: $label"
-    return 0
+    if [[ "$src" -ef "$dst" ]]; then
+      echo "[SKIP] Already linked: $label"
+      return 0
+    fi
+    # Stale standalone file or linked to an older blob -> atomically replace with hardlink
+    local tmp_link="${dst}.tmp-link"
+    rm -f "$tmp_link"
+    if ln "$src" "$tmp_link" 2>/dev/null; then
+      mv -f "$tmp_link" "$dst"
+      echo "[FIX]  Re-linked $label to current Ollama blob (reclaimed duplicate space)"
+      return 2
+    fi
+    rm -f "$tmp_link"
+    echo "[WARN] Could not re-link $label -> $dst" >&2
+    return 1
   fi
 
   mkdir -p "$(dirname "$dst")"
   if ln "$src" "$dst" 2>/dev/null; then
     echo "[OK]   Linked $label (0 extra disk space)"
+    return 3
   elif ln -s "$src" "$dst" 2>/dev/null; then
     echo "[OK]   Symlinked $label (different filesystem; keep Ollama model installed)"
+    return 3
   else
     echo "[WARN] Failed to link $label -> $dst" >&2
     return 1
@@ -120,7 +168,11 @@ sync_ollama_to_lmstudio() {
   echo "Target: $target_root"
   echo ""
 
-  local linked=0
+  local active_list
+  active_list=$(mktemp)
+  trap 'rm -f "$active_list"' RETURN
+
+  local linked=0 relinked=0 pruned=0
   while IFS= read -r -d '' manifest; do
     local model_name tag_name safe_name
     model_name=$(basename "$(dirname "$manifest")")
@@ -186,26 +238,46 @@ if model_digest:
       continue
     fi
 
+    printf '%s\n' "$safe_name" >> "$active_list"
+
     local dest_dir="$target_root/$safe_name"
     local dest_file="$dest_dir/$safe_name.gguf"
-    local existed=0
-    [[ -e "$dest_file" || -L "$dest_file" ]] && existed=1
-
-    link_blob "$blob_path" "$dest_file" "$safe_name" || true
-    if [[ "$existed" -eq 0 && ( -e "$dest_file" || -L "$dest_file" ) ]]; then
+    local rc=0
+    link_blob "$blob_path" "$dest_file" "$safe_name" || rc=$?
+    if [[ "$rc" -eq 3 ]]; then
       linked=$((linked + 1))
+    elif [[ "$rc" -eq 2 ]]; then
+      relinked=$((relinked + 1))
     fi
 
     # Link vision projector (mmproj) if present so multimodal models keep image support
+    local proj_dest="$dest_dir/mmproj-$safe_name.gguf"
     if [[ -n "${proj_digest:-}" ]]; then
       local proj_blob="$blobs_dir/${proj_digest/:/-}"
       if [[ -f "$proj_blob" ]]; then
-        link_blob "$proj_blob" "$dest_dir/mmproj-$safe_name.gguf" "mmproj-$safe_name (vision)" || true
+        link_blob "$proj_blob" "$proj_dest" "mmproj-$safe_name (vision)" || true
       fi
+    elif [[ -e "$proj_dest" || -L "$proj_dest" ]]; then
+      rm -f "$proj_dest"
+      echo "[PRUNE] Removed stale vision projector: mmproj-$safe_name.gguf"
     fi
   done < <(find "$manifest_root" -type f -print0)
 
-  printf "\nDone. Newly linked models: %d. Refresh LM Studio's 'My Models' tab if it is open.\n" "$linked"
+  # Prune orphaned folders in ollama-linked/ whose Ollama model was deleted.
+  # Without this, the remaining hardlink keeps the deleted model's blob alive on disk!
+  if [[ -d "$target_root" ]]; then
+    while IFS= read -r -d '' dir; do
+      local dname
+      dname=$(basename "$dir")
+      if ! grep -Fxq "$dname" "$active_list"; then
+        rm -rf "$dir"
+        echo "[PRUNE] Removed orphaned link folder: $dname"
+        pruned=$((pruned + 1))
+      fi
+    done < <(find "$target_root" -mindepth 1 -maxdepth 1 -type d -print0)
+  fi
+
+  printf "\nDone. Newly linked: %d | Re-linked: %d | Pruned orphaned: %d. Refresh LM Studio's 'My Models' tab if open.\n" "$linked" "$relinked" "$pruned"
 }
 
 sync_lmstudio_to_ollama() {
@@ -219,9 +291,18 @@ sync_lmstudio_to_ollama() {
     exit 1
   fi
 
-  printf '\n--- LM Studio -> Ollama ---\n'
+  local blobs_dir="$OLLAMA_MODELS_DIR/blobs"
+  mkdir -p "$blobs_dir"
+
+  if ! same_device "$LMSTUDIO_MODELS_DIR" "$blobs_dir"; then
+    echo "[WARN] Ollama dir ($OLLAMA_MODELS_DIR) and LM Studio dir ($LMSTUDIO_MODELS_DIR) are on different filesystems." >&2
+    echo "[WARN] Zero-copy hardlinking requires the same filesystem. Skipping LM Studio -> Ollama to avoid copying model files." >&2
+    return 0
+  fi
+
+  printf '\n--- LM Studio -> Ollama (Zero-Copy) ---\n'
   echo "Source: $LMSTUDIO_MODELS_DIR"
-  echo "Note: 'ollama create' copies weights into Ollama's store (uses extra disk space)."
+  echo "Blobs:  $blobs_dir"
   echo ""
 
   local existing_models
@@ -250,12 +331,26 @@ sync_lmstudio_to_ollama() {
       continue
     fi
 
+    echo "[HASH]      Computing SHA-256 for $fname..."
+    local sha256 blob_path
+    sha256=$(sha256_file "$gguf")
+    blob_path="$blobs_dir/sha256-$sha256"
+
+    # Pre-hardlink the LM Studio file into Ollama's blob store so `ollama create`
+    # reuses the existing blob instead of copying gigabytes of weights.
+    if [[ ! -e "$blob_path" ]]; then
+      ln "$gguf" "$blob_path"
+      echo "[LINK]      Hardlinked blob sha256-${sha256:0:12}... (0 extra disk space)"
+    elif ! [[ "$gguf" -ef "$blob_path" ]]; then
+      link_blob "$blob_path" "$gguf" "$fname" || true
+    fi
+
     tmp_modelfile=$(mktemp)
     printf 'FROM "%s"\n' "$gguf" > "$tmp_modelfile"
 
-    echo "[IMPORTING] $fname -> $ollama_name ..."
+    echo "[IMPORTING] $fname -> $ollama_name (reusing hardlinked blob)..."
     if ollama create "$ollama_name" -f "$tmp_modelfile"; then
-      echo "[OK]   Imported $ollama_name"
+      echo "[OK]        Imported $ollama_name (0 extra disk space)"
       existing_models+=$'\n'"$ollama_name"
     else
       echo "[WARN] 'ollama create $ollama_name' failed." >&2
